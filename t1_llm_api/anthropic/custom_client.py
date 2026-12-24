@@ -36,15 +36,22 @@ class CustomAnthropicAIClient(AIClient):
             Claude's API returns content as an array of content blocks.
             The response is printed to stdout before being returned.
         """
-        #TODO:
-        # https://docs.anthropic.com/en/api/messages-examples
-        # - Prepare headers with api key, anthropic version and content type
-        # - Add System prompt
-        # - Execute post request to AI API (use `requests`)
-        # - Parse response
-        # - Print response to console
-        # - Return ASSISTANT message
-        raise NotImplementedError
+        response = requests.post(
+            url=self._endpoint,
+            headers=self._headers(),
+            json=self._request_body(messages, **kwargs),
+        )
+        if response.status_code != 200:
+            raise Exception(f"HTTP {response.status_code}: {response.text}")
+
+        blocks = response.json().get("content")
+        if not blocks:
+            raise ValueError("No content in the response")
+
+        # Skip non-text blocks such as `thinking`
+        content = "".join(block["text"] for block in blocks if block["type"] == "text")
+        print(content)
+        return Message(Role.ASSISTANT, content)
 
     async def stream_response(self, messages: list[Message], **kwargs) -> Message:
         """
@@ -66,14 +73,45 @@ class CustomAnthropicAIClient(AIClient):
             Stops processing when 'message_stop' event is received.
             Each delta is printed to stdout as it arrives.
         """
-        #TODO:
-        # https://docs.anthropic.com/en/docs/build-with-claude/streaming
-        # - Prepare headers with api key, anthropic version and content type
-        # - Add System prompt
-        # - Execute post request to AI API (use `aihttp`)
-        # - Handle stream with chunks
-        # - Parse response
-        # - Print chunks to console
-        # - Return ASSISTANT message
-        raise NotImplementedError
+        chunks = []
+        body = self._request_body(messages, **kwargs)
+        body["stream"] = True
 
+        async with aiohttp.ClientSession() as session:
+            async with session.post(self._endpoint, headers=self._headers(), json=body) as response:
+                if response.status != 200:
+                    raise Exception(f"HTTP {response.status}: {await response.text()}")
+
+                # SSE: the payload is on lines starting with "data: "; other lines are event names or blank
+                async for raw_line in response.content:
+                    line = raw_line.decode("utf-8").strip()
+                    if not line.startswith("data: "):
+                        continue
+
+                    event = json.loads(line.removeprefix("data: "))
+                    if event["type"] == "message_stop":
+                        break
+                    if event["type"] == "error":
+                        raise Exception(f"Stream error: {event['error']}")
+                    if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
+                        text = event["delta"]["text"]
+                        print(text, end="", flush=True)
+                        chunks.append(text)
+
+        print()
+        return Message(Role.ASSISTANT, "".join(chunks))
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-api-key": self._api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+
+    def _request_body(self, messages: list[Message], **kwargs) -> dict:
+        return {
+            "model": self._model_name,
+            "system": self._system_prompt,
+            "messages": [message.to_dict() for message in messages],
+            "max_tokens": kwargs.get("max_tokens", 1024),
+        }
